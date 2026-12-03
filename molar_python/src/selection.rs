@@ -926,6 +926,8 @@ impl SelPy {
         self.bump_coords_version();
     }
 
+    #[pyo3(signature = (dims=None))]
+    #[pyo3(text_signature = "($self, dims=None)")]
     /// Unwrap selected atoms relative to the first atom of the selection.
     ///
     /// For each atom after the first, replace its position with the
@@ -936,18 +938,67 @@ impl SelPy {
     /// from :meth:`split_resindex` / :meth:`split_molecule`) before computing
     /// densities or other position-derived quantities.
     ///
+    /// This is not safe for a molecule whose size is close to half of the box;
+    /// use :meth:`unwrap_connectivity` for such molecules.
+    ///
+    /// :param dims: Periodic dimensions ``[x, y, z]`` booleans. None means all three.
     /// :returns: ``None``.
     /// :rtype: None
-    fn unwrap_simple(&self) -> PyResult<()> {
+    fn unwrap_simple(&self, dims: Option<[bool; 3]>) -> PyResult<()> {
+        let dims = dims.unwrap_or([true, true, true]);
         TmpSelMut {
             top: self.top_ptr_mut(),
             st: self.st_ptr_mut(),
             index: &self.index,
         }
-        .unwrap_simple()
+        .unwrap_simple_dim(PbcDims::new(dims[0], dims[1], dims[2]))
         .map_err(to_py_runtime_err)?;
         self.bump_coords_version();
         Ok(())
+    }
+
+    #[pyo3(signature = (cutoff, dims=None))]
+    #[pyo3(text_signature = "($self, cutoff, dims=None)")]
+    /// Make connected fragments of the selection whole across periodic boundaries.
+    ///
+    /// Atoms closer than ``cutoff`` (periodic distance) are connected. Each
+    /// connected fragment is traversed from its first atom, and every atom is
+    /// moved to its closest image relative to the atom it was reached from.
+    /// Unlike :meth:`unwrap_simple`, this is safe for molecules whose size is
+    /// close to half of the box.
+    ///
+    /// :param cutoff: Connectivity cutoff in nm (e.g. ``0.2`` for atomistic,
+    ///     ``0.6`` for coarse-grained systems).
+    /// :param dims: Periodic dimensions ``[x, y, z]`` booleans. None means all three.
+    /// :returns: Connected fragments, one selection per fragment.
+    /// :rtype: list[Sel]
+    ///
+    /// **Example**
+    ///
+    /// .. code-block:: python
+    ///
+    ///    frags = prot.unwrap_connectivity(0.2)
+    ///    frags = memb.unwrap_connectivity(0.6, dims=[True, True, False])
+    fn unwrap_connectivity(&self, cutoff: Float, dims: Option<[bool; 3]>) -> PyResult<Vec<SelPy>> {
+        let dims = dims.unwrap_or([true, true, true]);
+        let frags = TmpSelMut {
+            top: self.top_ptr_mut(),
+            st: self.st_ptr_mut(),
+            index: &self.index,
+        }
+        .unwrap_connectivity_dim(cutoff, PbcDims::new(dims[0], dims[1], dims[2]))
+        .map_err(to_py_runtime_err)?;
+        self.bump_coords_version();
+        Ok(Python::attach(|py| {
+            frags
+                .into_iter()
+                .map(|s| SelPy {
+                    top: UnsafeCell::new(self.py_top().clone_ref(py)),
+                    st: UnsafeCell::new(self.py_st().clone_ref(py)),
+                    index: s.into_svec(),
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (pbc = false))]

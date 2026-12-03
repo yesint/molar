@@ -148,6 +148,35 @@ mod tests {
     }
 
     #[test]
+    fn test_unwrap_connectivity_dims() -> anyhow::Result<()> {
+        let (mut sys, ind) = make_sel_prot()?;
+        let n = ind.len();
+        // Make the molecule whole first; fragments must cover every atom
+        let frags = sys.try_bind_mut(&ind)?.unwrap_connectivity(0.2)?;
+        assert_eq!(frags.iter().map(|f| f.len()).sum::<usize>(), n);
+
+        let k = ind.iter_index().nth(n / 2).unwrap();
+        let whole = sys.get_pos(k).unwrap().clone();
+        let a: Vector3f = sys.require_box()?.get_matrix().column(0).into();
+
+        // Shift along X and unwrap only in Y,Z: atom stays shifted
+        *sys.get_pos_mut(k).unwrap() += a;
+        let frags_yz = sys
+            .try_bind_mut(&ind)?
+            .unwrap_connectivity_dim(0.2, PbcDims::new(false, true, true))?;
+        // Without PBC in X the shifted atom is not connected to its neighbours
+        assert!(frags_yz.len() > frags.len());
+        assert_eq!(frags_yz.iter().map(|f| f.len()).sum::<usize>(), n);
+        assert!((sys.get_pos(k).unwrap() - (whole + a)).norm() < 1e-4);
+
+        // Unwrap in X: atom returns to its image next to the neighbours
+        sys.try_bind_mut(&ind)?
+            .unwrap_connectivity_dim(0.2, PbcDims::new(true, false, false))?;
+        assert!((sys.get_pos(k).unwrap() - whole).norm() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
     fn eigen_test() -> anyhow::Result<()> {
         let (mut sys, ind1) = make_sel_prot()?;
         let (_, ind2) = make_sel_prot()?;

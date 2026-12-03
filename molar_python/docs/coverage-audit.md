@@ -59,8 +59,6 @@ outside the force-field API additions.
 - Python cannot start or update a SASA calculation. `Sasa` is only an exported
   result type. Membrane bindings are disabled. Several Rust-only capabilities
   are not Python methods.
-- `Particle.pos = value` writes to the first coordinate slot. Use component
-  setters or selection coordinates for an indexed edit.
 - `Sel.set_same_*` changes the full backing topology. Use selected atom views
   for restricted edits.
 - `FileHandler.write_state(sel)` and `write_topology(sel)` use backing data.

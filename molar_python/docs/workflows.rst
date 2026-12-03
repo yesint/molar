@@ -191,6 +191,13 @@ results if needed.
 first selected atom. Use it for a small molecule whose extent fits in the
 box. It does not traverse bonds to unwrap a long chain.
 
+``unwrap_connectivity(cutoff)`` connects atoms closer than ``cutoff`` and
+traverses each connected fragment, imaging every atom against the atom it was
+reached from. Use it for large molecules, for example a membrane protein in a
+small box. It returns the list of connected fragments. Both methods accept
+``dims=[x, y, z]`` to unwrap only along some periodic dimensions; the default
+is all three.
+
 Secondary structure
 -------------------
 

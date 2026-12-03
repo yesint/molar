@@ -1,5 +1,4 @@
 use crate::prelude::*;
-use itertools::Itertools;
 use nalgebra::Const;
 use nalgebra::Rotation3;
 use nalgebra::Unit;
@@ -62,69 +61,60 @@ pub trait Modify: PosMutProvider {
 
     // ---- BoxProvider + Sized + Selectable methods ----
 
+    /// Make connected fragments whole across periodic boundaries.
+    ///
+    /// Atoms closer than `cutoff` (periodic distance) are connected. Each connected
+    /// fragment is traversed from its first atom, and every atom is moved to its
+    /// closest image relative to the atom it was reached from. Returns one selection
+    /// per fragment (isolated atoms give single-atom fragments).
     fn unwrap_connectivity(&mut self, cutoff: Float) -> Result<Vec<Sel>, MeasureError>
     where
-        Self: BoxProvider + Sized + Selectable,
+        Self: BoxProvider + Sized,
     {
         self.unwrap_connectivity_dim(cutoff, PBC_FULL)
     }
 
-    fn unwrap_connectivity_dim(&mut self, cutoff: Float, dims: PbcDims) -> Result<Vec<Sel>, MeasureError>
+    /// Same as [`Modify::unwrap_connectivity`], but only along the periodic `dims`.
+    fn unwrap_connectivity_dim(
+        &mut self,
+        cutoff: Float,
+        dims: PbcDims,
+    ) -> Result<Vec<Sel>, MeasureError>
     where
-        Self: BoxProvider + Sized + Selectable,
+        Self: BoxProvider + Sized,
     {
+        let n = self.len();
         let b = self.require_box()?.to_owned();
         let conn: SearchConnectivity =
-            distance_search_single_pbc(cutoff, self.iter_pos(), 0..self.len(), &b, PBC_FULL)?;
+            distance_search_single_pbc(cutoff, self.iter_pos(), 0..n, &b, dims)?;
 
-        // used atoms
-        let mut used = vec![false; self.len()];
-        // Centers to unwrap
-        let mut todo = Vec::<usize>::with_capacity(conn.len() / 2);
-        // Place first center to the stack
-        todo.push(0);
-        used[0] = true;
-        let mut sel_vec = vec![];
+        let mut used = vec![false; n];
+        let mut todo = Vec::<usize>::new();
         let mut res_sels = vec![];
-        loop {
-            // Loop while stack is not empty
+        for seed in 0..n {
+            if used[seed] {
+                continue;
+            }
+            used[seed] = true;
+            todo.push(seed);
+            // Global indices of the current fragment
+            let mut frag = vec![unsafe { self.get_index_unchecked(seed) }];
             while let Some(c) = todo.pop() {
-                // Central point
-                let p0 = unsafe { self.get_pos_mut_unchecked(c) }.to_owned();
-                // Iterate over connected points
+                let p0 = *unsafe { self.get_pos_unchecked(c) };
                 if let Some(v) = conn.get(c) {
-                    for ind in v {
-                        // Unwrap this point if it is not used yet
-                        if !used[*ind] {
-                            let p = unsafe { self.get_pos_mut_unchecked(*ind) };
+                    for &ind in v {
+                        if !used[ind] {
+                            used[ind] = true;
+                            let p = unsafe { self.get_pos_mut_unchecked(ind) };
                             *p = b.closest_image_dims(p, &p0, dims);
-                            // Add it to the stack
-                            todo.push(*ind);
-                            used[*ind] = true;
-                            // Add to current sel
-                            sel_vec.push(*ind);
+                            todo.push(ind);
+                            frag.push(unsafe { self.get_index_unchecked(ind) });
                         }
                     }
                 }
             }
-
-            // Check if any unused points remained
-            if let Some((i, _)) = used.iter().find_position(|el| **el == false) {
-                // If any found, add it to used and go on
-                todo.push(i);
-                used[i] = true;
-                // Create output selection
-                if !sel_vec.is_empty() {
-                    res_sels.push(self.select(&sel_vec).unwrap());
-                }
-                sel_vec.clear();
-            } else {
-                // Add remaining indices to the last selection
-                if !sel_vec.is_empty() {
-                    res_sels.push(self.select(&sel_vec).unwrap());
-                }
-                break;
-            }
+            // `frag` is never empty: it holds at least the seed
+            res_sels.push(Sel::from_vec(frag).unwrap());
         }
 
         Ok(res_sels)

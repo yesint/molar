@@ -182,9 +182,7 @@ are disabled. Rust analysis tasks, parallel selection methods, direct
 velocity/force arrays, and general force-field parameter export are not
 Python APIs.
 
-Known behavior to account for: ``Particle.pos = value`` currently writes to
-the first coordinate slot. Use ``particle.x``, ``y``, and ``z`` setters or
-write a selection coordinate array instead. ``set_same_*`` methods currently
+Known behavior to account for: ``set_same_*`` methods currently
 apply to the full backing topology; iterate selected atom views for restricted
 property edits. ``FileHandler.write_state(sel)`` and ``write_topology(sel)``
 use the backing state/topology. Use ``sel.save()`` or ``write(sel)`` for a subset.

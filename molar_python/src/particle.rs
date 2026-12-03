@@ -75,9 +75,6 @@ impl ParticlePy {
 
     /// Set atom position from a length-3 vector.
     ///
-    /// The current implementation writes to the first coordinate slot. Use the
-    /// ``x``, ``y``, and ``z`` setters for an indexed particle edit.
-    ///
     /// :param pos: New position vector.
     /// :returns: ``None``.
     /// :rtype: None
@@ -89,7 +86,7 @@ impl ParticlePy {
             ));
         }
         let src = pos.data();
-        let dst = self.st_mut().coords.as_mut_ptr() as *mut Float;
+        let dst = self.st_mut().coords[self.id].coords.as_mut_ptr();
         if src != dst {
             unsafe { std::ptr::copy_nonoverlapping(src, dst, 3) };
         }
