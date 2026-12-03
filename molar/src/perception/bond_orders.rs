@@ -255,20 +255,14 @@ pub fn assign_bond_orders(
         input_orders.clone()
     };
 
-    // Canonical bond orders pinned before the search: standard residues first (most specific),
-    // then functional groups. These take priority over the input orders and the search.
-    let mut template = if options.use_functional_groups {
-        super::functional_groups::functional_group_orders(&z, &adj, coords)
+    // Seed the named residue orders before assigning whole functional groups.
+    let mut template = if options.use_residue_templates {
+        super::residue_templates::residue_template_orders(top, &pairs)
     } else {
         vec![None; m]
     };
-    if options.use_residue_templates {
-        let residue = super::residue_templates::residue_template_orders(top, &pairs);
-        for b in 0..m {
-            if residue[b].is_some() {
-                template[b] = residue[b];
-            }
-        }
+    if options.use_functional_groups {
+        super::functional_groups::assign_functional_group_orders(&z, &adj, coords, &mut template);
     }
 
     // Per bond: a fixed integer order, or `None` for a free variable. The domain cap is the
@@ -1738,6 +1732,41 @@ mod tests {
         assert_eq!(final_charges(&top, &a).iter().sum::<i32>(), -1);
         // The carboxyl template pins a canonical form, so the symmetric choice is not flagged.
         assert!(a.warnings().is_empty());
+    }
+
+    #[test]
+    fn terminal_carboxyl_uses_one_double_bond_in_either_atom_order() {
+        for names in [["O", "OXT"], ["OXT", "O"]] {
+            // Zwitterionic glycine, with both terminal oxygens and every H explicit.
+            let mut top = topo(
+                &[7, 6, 6, 8, 8, 1, 1, 1, 1, 1],
+                &[(0, 1, U), (1, 2, U), (2, 3, U), (2, 4, U), (0, 5, U),
+                  (0, 6, U), (0, 7, U), (1, 8, U), (1, 9, U)],
+            );
+            for (i, name) in ["N", "CA", "C", names[0], names[1]].iter().enumerate() {
+                let mut atom = top.atoms.get_mut(i).unwrap();
+                atom.set_resname("GLY");
+                atom.set_name(name);
+            }
+            let assignment = solve(&top, &BondOrderOptions::default());
+            let orders = final_orders(&top, &assignment);
+            let charges = final_charges(&top, &assignment);
+            for (j, name) in names.iter().enumerate() {
+                assert_eq!(orders[2 + j], if *name == "O" { D } else { S });
+                assert_eq!(charges[3 + j], if *name == "O" { 0 } else { -1 });
+            }
+
+            // Protonating the atom named O forces the double bond onto OXT.
+            let (carbonyl_oxygen, hydroxyl_oxygen) = if names[0] == "O" { (4, 3) } else { (3, 4) };
+            top.atoms.push(&Atom::new().with_atomic_number(1));
+            top.bonds.push(&Bond::new(hydroxyl_oxygen, 10));
+            let assignment = solve(&top, &BondOrderOptions::default());
+            assignment.apply_to(&mut top).unwrap();
+            for bond in top.bonds.iter().filter(|bond| bond.i1() == 2) {
+                let expected = if bond.i2() == carbonyl_oxygen { D } else { S };
+                assert_eq!(bond.order(), expected);
+            }
+        }
     }
 
     #[test]

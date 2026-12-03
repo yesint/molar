@@ -18,30 +18,28 @@
 
 use crate::prelude::*;
 
-/// Canonical bond orders for the recognized functional groups, indexed by bond. `None` means no
-/// template applies to that bond.
+/// Apply functional-group orders to the bond-indexed residue template.
 ///
 /// `coords` (one position per atom, or `None`) decides between otherwise equivalent terminal
-/// oxygens by bond length; without it the lowest index wins.
-pub(super) fn functional_group_orders(
+/// oxygens by bond length. Residue names then atom indices break ties.
+pub(super) fn assign_functional_group_orders(
     z: &[u8],
     adj: &BondAdjacency,
     coords: Option<&[Pos]>,
-) -> Vec<Option<BondOrder>> {
-    let mut orders: Vec<Option<BondOrder>> = vec![None; adj.n_bonds()];
+    orders: &mut [Option<BondOrder>],
+) {
     for a in 0..adj.n_atoms() {
         match z[a] {
             7 => {
-                nitro(a, z, adj, &mut orders);
-                n_oxide(a, z, adj, &mut orders);
-                azide(a, z, adj, &mut orders);
+                nitro(a, z, adj, orders);
+                n_oxide(a, z, adj, orders);
+                azide(a, z, adj, orders);
             }
-            6 => carboxyl(a, z, adj, coords, &mut orders),
-            16 => sulfoxide(a, z, adj, &mut orders),
+            6 => carboxyl(a, z, adj, coords, orders),
+            16 => sulfoxide(a, z, adj, orders),
             _ => {}
         }
     }
-    orders
 }
 
 fn degree(adj: &BondAdjacency, a: usize) -> usize {
@@ -131,7 +129,7 @@ fn sulfoxide(a: usize, z: &[u8], adj: &BondAdjacency, orders: &mut [Option<BondO
 /// or neutral for an acid/ester whose second oxygen keeps a substituent or hydrogen) then
 /// follows from the valence model. Between two terminal oxygens the shorter C-O bond is the
 /// double one when `coords` is given — with hydrogens stripped that separates C=O (~0.12 nm)
-/// from C-OH (~0.135 nm) — and the lowest index otherwise.
+/// from C-OH (~0.135 nm). A named carbonyl wins ties, then the lower atom index.
 fn carboxyl(
     a: usize,
     z: &[u8],
@@ -155,25 +153,29 @@ fn carboxyl(
     if terminal.is_empty() {
         return;
     }
-    terminal.sort_by_key(|&&(atom, _, _)| atom);
+    terminal.sort_by_key(|&&(atom, bond, _)| (orders[bond] != Some(BondOrder::Double), atom));
     if let Some(c) = coords {
-        // Stable sort: equal lengths keep the lowest-index order.
+        // A stable sort preserves the residue-name preference for equal lengths.
         terminal.sort_by(|&&(p, _, _), &&(q, _, _)| {
             (c[p] - c[a]).norm().total_cmp(&(c[q] - c[a]).norm())
         });
     }
     let double_bond = terminal[0].1;
-    claim(orders, double_bond, BondOrder::Double);
+    // Assign the pair together, including when a named oxygen carries an explicit H.
     for &(_, bond, _) in &oxygens {
-        if bond != double_bond {
-            claim(orders, bond, BondOrder::Single);
-        }
+        orders[bond] = Some(if bond == double_bond { BondOrder::Double } else { BondOrder::Single });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn functional_group_orders(z: &[u8], adj: &BondAdjacency, coords: Option<&[Pos]>) -> Vec<Option<BondOrder>> {
+        let mut orders = vec![None; adj.n_bonds()];
+        assign_functional_group_orders(z, adj, coords, &mut orders);
+        orders
+    }
 
     fn adjacency(n: usize, bonds: &[[usize; 2]]) -> BondAdjacency {
         BondAdjacency::build(n, bonds.iter().copied())
