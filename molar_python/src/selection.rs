@@ -3,9 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use molar::prelude::*;
 use molar_ff::{ApplyCharges, ApplyFF};
-use numpy::nalgebra::{Const, Dyn, VectorView};
 use numpy::{
-    PyArray1, PyArrayLike1, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray,
+    PyArray1, PyArrayLike1, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::{exceptions::PyIndexError, prelude::*, types::PyAny};
@@ -1161,7 +1160,7 @@ impl SelPy {
             Measure::inertia(self).map_err(to_py_runtime_err)?
         };
         let mom = clone_vec_to_pyarray1(&moments, py);
-        let ax = axes.to_pyarray(py);
+        let ax = matrix_to_pyarray(&axes, py);
         Ok((mom, ax))
     }
 
@@ -1193,9 +1192,7 @@ impl SelPy {
     ///    import numpy as np
     ///    sel.translate(np.array([0.5, 0.0, 0.0], dtype=np.float32))  # shift 0.5 nm along x
     fn translate<'py>(&self, arg: PyArrayLike1<'py, Float>) -> PyResult<()> {
-        let vec: VectorView<Float, Const<3>, Dyn> = arg
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion to Vector3 has failed"))?;
+        let vec = vector3(&arg)?;
         TmpSelMut {
             top: self.top_ptr_mut(),
             st: self.st_ptr_mut(),

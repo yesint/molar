@@ -1,7 +1,7 @@
 use molar::prelude::*;
 use numpy::{
-    nalgebra::{self, Const},
-    npyffi, Element, PyArray1, PyArrayMethods, ToNpyDims, PY_ARRAY_API,
+    ndarray::{Array2, ShapeBuilder}, npyffi, IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1,
+    ToNpyDims, PY_ARRAY_API,
 };
 use pyo3::prelude::*;
 use std::ffi::c_void;
@@ -115,34 +115,26 @@ pub(crate) fn map_const_pyarray_to_vec3<'py>(
     }
 }
 
-/// numpy built-in [to_pyarray] method always produces 2D arrays,while we need 1D
-/// arrays when converting from vectors. This is the fork of original method which
-/// does this.
-///
-/// Note that the NumPy array always has Fortran memory layout
-/// matching the [memory layout][memory-layout] used by [`nalgebra`].
-///
-/// [memory-layout]: https://nalgebra.org/docs/faq/#what-is-the-memory-layout-of-matrices
-pub(crate) fn clone_vec_to_pyarray1<'py, N, R, S>(
-    v: &nalgebra::Matrix<N, R, Const<1>, S>,
-    py: Python<'py>,
-) -> Bound<'py, PyArray1<N>>
-where
-    N: nalgebra::Scalar + Element,
-    R: nalgebra::Dim,
-    S: nalgebra::Storage<N, R, Const<1>>,
-{
-    unsafe {
-        let array = PyArray1::<N>::new(py, (v.nrows(),), true);
-        let mut data_ptr = array.data();
-        if v.data.is_contiguous() {
-            std::ptr::copy_nonoverlapping(v.data.ptr(), data_ptr, v.len());
-        } else {
-            for item in v.iter() {
-                data_ptr.write(item.clone_ref(py));
-                data_ptr = data_ptr.add(1);
-            }
-        }
-        array
+/// Read three components in logical order, including strided NumPy views.
+pub(crate) fn vector3(arr: &PyReadonlyArray1<'_, Float>) -> PyResult<Vector3f> {
+    let v = arr.as_array();
+    if v.len() != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err("expected a length-3 vector"));
     }
+    Ok(Vector3f::new(v[0], v[1], v[2]))
+}
+
+pub(crate) fn clone_vec_to_pyarray1<'py>(
+    v: &Vector3f,
+    py: Python<'py>,
+) -> Bound<'py, PyArray1<Float>> {
+    PyArray1::from_slice(py, v.as_slice())
+}
+
+/// Keep the column-major layout of box vectors and principal axes.
+pub(crate) fn matrix_to_pyarray<'py>(
+    matrix: &Matrix3f,
+    py: Python<'py>,
+) -> Bound<'py, PyArray2<Float>> {
+    Array2::from_shape_fn((3, 3).f(), |index| matrix[index]).into_pyarray(py)
 }

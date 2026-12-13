@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use molar::prelude::*;
 use molar_ff::{ApplyCharges, ApplyFF, PrepareForFF, PrepareOptions};
-use numpy::nalgebra::{Const, VectorView};
 use numpy::{PyArray1, PyArrayLike1};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::{exceptions::PyTypeError, prelude::*, types::PyTuple};
@@ -652,7 +651,7 @@ impl SystemPy {
             }};
             
             let pos = args.get_item(1)?.extract::<PyArrayLike1<Float>>()?;
-            let v: VectorView<Float, Const<3>> = pos.try_as_matrix().unwrap();
+            let v = vector3(&pos)?;
             
             slf_b.r_top_mut().add_atoms(std::iter::once(&ab).cloned());
             slf_b

@@ -1,10 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use molar::prelude::*;
-use numpy::{
-    nalgebra::{self},
-    PyArrayMethods,
-};
+use numpy::PyArrayMethods;
 use pyo3::{
     exceptions::{PyNotImplementedError, PyTypeError, PyValueError},
     prelude::*,

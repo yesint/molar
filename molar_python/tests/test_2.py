@@ -230,6 +230,21 @@ def test_system_call_variants(system):
     assert len(sel_range) in (199, 200)
 
 
+def test_periodic_box_preserves_columns_and_strided_inputs():
+    matrix = np.array([[2, 0.5, 0.25], [0, 3, 0.5], [0, 0, 4]], dtype=np.float32)
+    for array in (matrix, matrix.copy(order="F"), matrix.repeat(2, axis=1)[:, ::2]):
+        box = PeriodicBox(array)
+        assert_allclose(box.get_matrix(), matrix)
+        assert box.get_matrix().flags.f_contiguous
+        point = np.array([3, 2, 1], dtype=np.float32)[::-1]
+        assert_allclose(box.to_lab_coords(point), matrix @ point)
+
+    with pytest.raises(ValueError):
+        PeriodicBox(matrix[:2])
+    with pytest.raises(ValueError):
+        box.to_lab_coords([1, 2])
+
+
 def test_periodic_box_vectors_angles_and_shortest_vector():
     b = PeriodicBox([1, 2, 3], [90, 90, 90])
 
