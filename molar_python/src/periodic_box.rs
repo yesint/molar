@@ -1,8 +1,7 @@
 use crate::utils::*;
 use molar::prelude::*;
 use numpy::{
-    nalgebra::{Const, Dyn, MatrixView, VectorView},
-    AllowTypeChange, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2, ToPyArray,
+    AllowTypeChange, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2,
 };
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -62,9 +61,11 @@ impl PeriodicBoxPy {
                 let arr: PyArrayLike2<'py, Float, AllowTypeChange> =
                     py_args.get_item(0)?.extract()?;
 
-                let m: MatrixView<Float, Const<3>, Const<3>, Dyn, Dyn> = arr
-                    .try_as_matrix()
-                    .ok_or_else(|| PyValueError::new_err("conversion to 3x3 matrix has failed"))?;
+                let view = arr.as_array();
+                if view.shape() != [3, 3] {
+                    return Err(PyValueError::new_err("expected a 3x3 box matrix"));
+                }
+                let m = Matrix3f::from_fn(|i, j| view[[i, j]]);
 
                 let pb = PeriodicBox::from_matrix(m)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -78,13 +79,8 @@ impl PeriodicBoxPy {
                 let a_arr: PyArrayLike1<'py, Float, AllowTypeChange> =
                     py_args.get_item(1)?.extract()?;
 
-                let v: VectorView<Float, Const<3>, Dyn> = v_arr.try_as_matrix().ok_or_else(|| {
-                    PyValueError::new_err("conversion of vectors to Vector3 has failed")
-                })?;
-
-                let a: VectorView<Float, Const<3>, Dyn> = a_arr.try_as_matrix().ok_or_else(|| {
-                    PyValueError::new_err("conversion of angles to Vector3 has failed")
-                })?;
+                let v = vector3(&v_arr)?;
+                let a = vector3(&a_arr)?;
 
                 let pb = PeriodicBox::from_vectors_angles(v[0], v[1], v[2], a[0], a[1], a[2])
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -132,9 +128,7 @@ impl PeriodicBoxPy {
         dims: Option<[bool; 3]>,
     ) -> PyResult<Bound<'py, PyArray1<Float>>> {
         let dims = dims.unwrap_or([true, true, true]);
-        let v: VectorView<Float, Const<3>, Dyn> = arr
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion to Vector3 has failed"))?;
+        let v = vector3(&arr)?;
 
         let pbc = PbcDims::new(dims[0], dims[1], dims[2]);
         let out_v = self.0.shortest_vector_dims(&v, pbc);
@@ -159,12 +153,8 @@ impl PeriodicBoxPy {
         dims: Option<[bool; 3]>,
     ) -> PyResult<Bound<'py, PyArray1<Float>>> {
         let dims = dims.unwrap_or([true, true, true]);
-        let p: VectorView<Float, Const<3>, Dyn> = point
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of point to Vector3 has failed"))?;
-        let t: VectorView<Float, Const<3>, Dyn> = target
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of target to Vector3 has failed"))?;
+        let p = vector3(&point)?;
+        let t = vector3(&target)?;
 
         let pbc = PbcDims::new(dims[0], dims[1], dims[2]);
         let out = t + self.0.shortest_vector_dims(&(p - t), pbc);
@@ -176,7 +166,7 @@ impl PeriodicBoxPy {
     /// :returns: ``3x3`` box matrix.
     /// :rtype: numpy.ndarray
     fn get_matrix<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<Float>> {
-        self.0.get_matrix().to_pyarray(py)
+        matrix_to_pyarray(&self.0.get_matrix(), py)
     }
 
     /// Convert Cartesian coordinates to box coordinates.
@@ -190,9 +180,7 @@ impl PeriodicBoxPy {
         py: Python<'py>,
         point: PyArrayLike1<'py, Float, AllowTypeChange>,
     ) -> PyResult<Bound<'py, PyArray1<Float>>> {
-        let p: VectorView<Float, Const<3>, Dyn> = point
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of point to Vector3 has failed"))?;
+        let p = vector3(&point)?;
         let v = self.0.to_box_coords(&p);
         Ok(clone_vec_to_pyarray1(&v, py))
     }
@@ -208,9 +196,7 @@ impl PeriodicBoxPy {
         py: Python<'py>,
         point: PyArrayLike1<'py, Float, AllowTypeChange>,
     ) -> PyResult<Bound<'py, PyArray1<Float>>> {
-        let p: VectorView<Float, Const<3>, Dyn> = point
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of point to Vector3 has failed"))?;
+        let p = vector3(&point)?;
         let v = self.0.to_lab_coords(&p);
         Ok(clone_vec_to_pyarray1(&v, py))
     }
@@ -261,12 +247,8 @@ impl PeriodicBoxPy {
         p2: PyArrayLike1<'py, Float, AllowTypeChange>,
         dims: [bool; 3],
     ) -> PyResult<Float> {
-        let p1: VectorView<Float, Const<3>, Dyn> = p1
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of point to Vector3 has failed"))?;
-        let p2: VectorView<Float, Const<3>, Dyn> = p2
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of target to Vector3 has failed"))?;
+        let p1 = vector3(&p1)?;
+        let p2 = vector3(&p2)?;
 
         let pbc = PbcDims::new(dims[0], dims[1], dims[2]);
         Ok(self.0.shortest_vector_dims(&(p2 - p1), pbc).norm_squared())
@@ -311,9 +293,7 @@ impl PeriodicBoxPy {
         py: Python<'py>,
         p: PyArrayLike1<'py, Float, AllowTypeChange>,
     ) -> PyResult<Bound<'py, PyArray1<Float>>> {
-        let v: VectorView<Float, Const<3>, Dyn> = p
-            .try_as_matrix()
-            .ok_or_else(|| PyValueError::new_err("conversion of point to Vector3 has failed"))?;
+        let v = vector3(&p)?;
         Ok(clone_vec_to_pyarray1(&self.0.wrap_vec(&v), py))
     }
 }

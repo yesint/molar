@@ -24,10 +24,7 @@ categories = ["science", "simulation", "external-ffi-bindings"]
 description = "Molar is a rust library for analysis of MD trajectories and molecular modeling"
 
 [workspace.dependencies]
-# Capped below 0.35: the `numpy` crate (molar_python) only supports nalgebra
-# <0.35, and an unbounded `>=` lets molar/powersasa float to 0.35 while numpy
-# stays on 0.34, producing two incompatible nalgebra types. Bump this in lockstep
-# with numpy's nalgebra support.
+# The core, powersasa and Python bindings must use compatible matrix types.
 nalgebra = "0.34"
 matrixmultiply = "0.3.10"
 peg = "0.8.5"

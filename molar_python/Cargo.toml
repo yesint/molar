@@ -1,7 +1,7 @@
 [package]
 name = "molar_python"
 
-version = "2.5.1"
+version = "2.5.2"
 edition.workspace = true
 authors.workspace = true
 
@@ -29,7 +29,8 @@ pyo3-log = "0.13.4"
 molar = {version = "2.5.1", path = "../molar"}
 molar_ff = {version = "2.5.0", path = "../molar_ff", features = ["espaloma"]}
 #molar_membrane = {version = "0.10.0", path = "../molar_membrane"}
-numpy = {version = "0.29", features = ["nalgebra"]}
+numpy = "0.29"
+nalgebra.workspace = true
 env_logger = "0.11"
 log.workspace = true
 triomphe.workspace = true
