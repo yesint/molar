@@ -46,3 +46,7 @@ espaloma = []
 [[example]]
 name = "amber_gpu"
 required-features = ["gpu"]
+
+[[example]]
+name = "openmm_bench"
+required-features = ["gpu"]

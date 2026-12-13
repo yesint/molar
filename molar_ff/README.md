@@ -29,7 +29,7 @@ The mask excludes interactions involving only fixed atoms. For repeated
 minimizations, share the model across threads and retain one `model.minimizer()`
 per worker. With the `gpu` feature, retain a `GpuContext` and call
 `model.prepare_gpu(&mut context, &movable)?.minimize(&mut batch, options)?`.
-The GPU supports up to 256 atoms per molecule.
+MolAR selects the GPU kernel from the atom count. Both kernels support fixed atoms.
 
 GAFF and GAFF2 use Espaloma charges and the default Amber cutoff settings.
 MMFF uses its own charge model and all eligible intrafragment pairs. See
@@ -238,34 +238,49 @@ for report in &reports {
 }
 ```
 
-The implementation assigns one workgroup to each conformer and supports
-1–256 atoms per molecule. It precomputes a dense pair table, including exclusions
-and the scaled 1–4 terms. Each workgroup evaluates the bonded and nonbonded
-terms, maintains independent L-BFGS history and selects its own line-search
-steps. A call transfers coordinates to the GPU once and returns the final
-coordinates, energies, movable-atom forces and stopping information together.
+For up to 256 atoms, one workgroup minimizes each conformer. This kernel
+uses a dense pair table and keeps the L-BFGS history and line search on the
+GPU. Each call transfers the coordinates once and returns the coordinates,
+energies, forces and stopping information together.
+
+For larger topologies, multiple workgroups evaluate all bonded and nonbonded
+terms in one frame. Each thread accumulates the gradient and energy share of
+one atom. The host sums energies in double precision and runs the same L-BFGS
+optimizer as the CPU implementation. Each trial transfers coordinates and
+returns gradients and energy contributions. A batch processes these frames
+in sequence and shares the GPU buffers across frames.
+
+For large GAFF systems, the host bins atoms in cells with a width equal to
+the cutoff plus a 0.1 nm skin. The GPU checks the atoms in the same and
+adjacent cells against the actual cutoff. The host rebuilds the bins when
+any atom moves at least half the skin, including during line searches.
+Sparse rows store exclusions and scaled 1–4 terms. The latter apply at all
+distances. Storage scales linearly for bounded molecular connectivity.
+MMFF retains all eligible pairs within each connected molecule, so its
+pair storage can still grow quadratically for a large connected molecule.
+The device must have enough memory and support each storage buffer size.
+
 Set `max_steps` to zero for single-point evaluation. Fixed coordinates remain
 unchanged and fixed atoms have zero reported force. Interactions entirely
 within the fixed group contribute no energy. If any initial frame is invalid,
 the call returns an error and leaves all input frames unchanged.
 
 The host subtracts each frame's centroid in double precision before converting
-coordinates to single precision. The GPU uses single precision throughout. The
+coordinates to single precision. The force kernels use single precision. The
 CPU and GPU optimizations can reach different local minima from the same
 starting coordinates. Check final forces and stopping reasons. A frame that
 meets the tolerance in single precision can slightly exceed it when evaluated
 in double precision. For a strict force limit, check the returned coordinates
 with `AmberModel::evaluate_movable` and refine any frames above the limit.
-Use the CPU path for double precision, larger systems, or systems without a
-supported GPU.
+Use the CPU path for double-precision forces or systems without a supported GPU.
 The GPU API returns errors when the adapter or requested batch size is
-unsupported. Reduce the number of frames per call if the history buffer exceeds
-the device limit.
+unsupported. For the small-system kernel, reduce the number of frames per call if the
+history buffer exceeds the device limit.
 
 Run the hardware test and a benchmark from the MolAR workspace with these commands.
 
 ```bash
-cargo test --release -p molar_ff --features gpu --test amber_gpu -- --ignored --nocapture
+cargo test --release -p molar_ff --features gpu --test amber_gpu --test force_field -- --ignored --nocapture
 RAYON_NUM_THREADS=8 cargo run --release -p molar_ff --features gpu --example amber_gpu -- \
     molar_ff/tests/data/gaff_ref/sdf/Ibuprofen.sdf 100 1000 5
 ```
@@ -279,3 +294,34 @@ and a CPU control that rounds the centered input to single precision.
 The example reports setup separately. Its GPU timings include host transfers,
 synchronization and readback. A separate CPU evaluation checks each returned
 geometry outside the timed interval.
+
+### Compare GPU minimization with OpenMM
+
+The `openmm_bench` example reads a topology from SDF and all frames from
+the binary format described above. It assigns GAFF2 parameters and Espaloma
+charges once, then exports the exact model and input coordinates. The Python
+script requires NumPy and OpenMM. It constructs the same switched LJ,
+shifted-force Coulomb and scaled 1–4 interactions and checks starting energies
+and the first frame's forces against MolAR's double-precision evaluation.
+
+```bash
+cargo run --release -p molar_ff --features gpu --example openmm_bench -- \
+    molecule.sdf frames.bin 200 3 model.json
+python molar_ff/tools/benchmark_openmm.py model.json --platform CUDA
+```
+
+Use `--platform OpenCL` for an OpenCL device. To prepare the dry 40-lipid
+bilayer with RDKit and NumPy, run the following command and use `popc.sdf`
+and `popc.bin` as the two input files.
+
+```bash
+python molar_ff/tools/prepare_popc.py ../charmm_gui_neo/output/sandbox-popc.zip popc
+```
+
+Both programs report input, topology preparation and GPU setup separately
+from the first minimization and subsequent repetitions. MolAR processes
+the conformers as a batch. OpenMM reuses one context and minimizes each
+frame independently. Compare the medians of `min_ms`. The two optimizers
+use different convergence criteria, so the benchmark sets a tight tolerance
+and uses the same iteration limit. Check endpoint energies as well as time.
+See [the Radeon measurements](GPU_BENCHMARK.md) for the inputs and results.

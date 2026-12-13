@@ -1,10 +1,7 @@
 // Halgren, MMFF.I (1996), EB, EA, EBA, ET, EOOP, EvdW and EQ.
 // Same coefficients, derivatives and units as mmff/energy.rs.
 // Each lane accumulates its own gradient and a fraction of each energy.
-fn evaluate(i: u32, pos: vec3f) -> vec4f {
-    xyz[i] = pos;
-    workgroupBarrier();
-    if i >= opt.n { return vec4f(0.0); }
+fn bonded(i: u32) -> vec4f {
     let atom = atoms[i];
     var g = vec3f(0.0);
     var e = 0.0;
@@ -87,26 +84,25 @@ fn evaluate(i: u32, pos: vec3f) -> vec4f {
             g += select(select(select(-a-c-d,c,i==id.z),d,i==id.w),a,i==id.x);
         }
     }
-    for (var j=0u; j<opt.n; j++) {
-        let p = pairs[j*opt.n+i];
-        if p.w == 0.0 { continue; }
-        let delta = pos-xyz[j];
-        let r = length(delta);
-        if r < 1e-12 { return invalid; }
-        let t = r/p.x;
-        let t3 = t*t*t;
-        let t6 = t3*t3;
-        let den = 1.0/(t+0.07);
-        let y = 1.07*den;
-        let y3 = y*y*y;
-        let h = p.y*y3*y3*y;
-        let b = 1.0/(t6*t+0.12);
-        let lj = h*(1.12*b-2.0);
-        let inv = 1.0/(r+0.005);
-        let el = p.z*inv;
-        e += 0.5*(lj+el);
-        g -= delta*((7.0*(lj*den+1.12*h*b*b*t6)/p.x+el*inv)/r);
-    }
-    if !valid(e) || !valid(dot(g,g)) { return invalid; }
-    return vec4f(select(vec3f(0.0),g,atom.movable!=0u),e);
+    return vec4f(g,e);
+}
+
+fn pair_value(delta: vec3f, p: vec4f) -> vec4f {
+    let invalid = vec4f(0.0,0.0,0.0,1e35);
+    let r = length(delta);
+    if r < 1e-12 { return invalid; }
+    let t = r/p.x;
+    let t3 = t*t*t;
+    let t6 = t3*t3;
+    let den = 1.0/(t+0.07);
+    let y = 1.07*den;
+    let y3 = y*y*y;
+    let h = p.y*y3*y3*y;
+    let b = 1.0/(t6*t+0.12);
+    let lj = h*(1.12*b-2.0);
+    let inv = 1.0/(r+0.005);
+    let el = p.z*inv;
+    let e = 0.5*(lj+el);
+    let g = -delta*((7.0*(lj*den+1.12*h*b*b*t6)/p.x+el*inv)/r);
+    return vec4f(g,e);
 }

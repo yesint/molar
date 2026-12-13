@@ -40,6 +40,21 @@ fn valid(x: f32) -> bool {
 
 __EVALUATE__
 
+fn evaluate(i: u32, pos: vec3f) -> vec4f {
+    xyz[i] = pos;
+    workgroupBarrier();
+    if i >= opt.n { return vec4f(0.0); }
+    var value = bonded(i);
+    for (var j=0u; j<opt.n; j++) {
+        let p = pairs[j*opt.n+i];
+        if p.w != 0.0 { value += pair_value(pos-xyz[j],p); }
+    }
+    if !valid(value.w) || !valid(dot(value.xyz,value.xyz)) {
+        return vec4f(0.0,0.0,0.0,1e35);
+    }
+    return vec4f(select(vec3f(0.0),value.xyz,atoms[i].movable!=0u),value.w);
+}
+
 @compute @workgroup_size(WIDTH)
 fn minimize(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) i: u32) {
     let base = group.x*(opt.n+1u);

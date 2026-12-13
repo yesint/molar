@@ -143,3 +143,117 @@ fn shared_device_and_mask() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires a physical GPU"]
+fn multiple_workgroups_preserve_forces_and_batch_semantics() -> anyhow::Result<()> {
+    let (unit, coords) = fixture("Ethanol");
+    let mut top = Topology::default();
+    let mut x = Vec::new();
+    for copy in 0..30 {
+        let start = x.len();
+        for (atom, mut p) in unit.iter_atoms().zip(coords.iter().copied()) {
+            top.atoms.push(&Atom::from(&atom));
+            p[0] += 0.72 * (copy % 5) as f64;
+            p[1] += 0.72 * (copy / 5) as f64;
+            x.push(p);
+        }
+        for bond in unit.iter_bonds() {
+            let [a, b] = bond.pair();
+            top.bonds
+                .push(&Bond::with_order(start + a, start + b, bond.order()));
+        }
+    }
+    assert!(x.len() > 256 && x.len() % 128 != 0);
+    let st = State {
+        coords: x
+            .iter()
+            .map(|p| Pos::new(p[0] as Float, p[1] as Float, p[2] as Float))
+            .collect(),
+        ..Default::default()
+    };
+    let system = System::new(top, st)?;
+    let mut ctx = molar_ff::GpuContext::new()?;
+    let mut movable = vec![true; x.len()];
+    movable[..12].fill(false);
+    for kind in fields() {
+        let model = kind.prepare(&system, 1.)?;
+        let gpu = model.prepare_gpu(&mut ctx, &movable)?;
+        let mut batch = vec![x.clone(), x.clone()];
+        batch[1][22][2] += 0.065;
+        let initial = batch.clone();
+        for max_steps in [0, 20] {
+            let reports = gpu.minimize(
+                &mut batch,
+                MinimizeOptions {
+                    max_steps,
+                    ..Default::default()
+                },
+            )?;
+            for ((p, start), report) in batch.iter().zip(&initial).zip(reports) {
+                if max_steps == 0 {
+                    assert_eq!(p, start);
+                } else {
+                    assert!(report.final_energy < report.initial_energy);
+                    assert_eq!(&p[..12], &start[..12]);
+                }
+                let cpu = model.evaluate_movable(p, &movable)?;
+                assert!(
+                    (cpu.energy.total() - report.final_energy).abs() < 0.05,
+                    "{kind:?} {:?} {}",
+                    cpu.energy,
+                    report.final_energy
+                );
+                assert!(report.forces[..12].iter().all(|&f| f == [0.; 3]));
+                for (a, b) in cpu.forces[12..]
+                    .iter()
+                    .flatten()
+                    .zip(report.forces[12..].iter().flatten())
+                {
+                    assert!((a - b).abs() < 0.4, "{kind:?} {a} vs {b}");
+                }
+            }
+        }
+        batch[1].fill([0.; 3]);
+        let original = batch.clone();
+        assert!(
+            gpu.minimize(
+                &mut batch,
+                MinimizeOptions {
+                    max_steps: 1,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(batch, original);
+    }
+    // This cutoff is shorter than the intramolecular 1-4 distances.
+    // These pairs still contribute even when the spatial bins omit them.
+    use molar_ff::{
+        ApplyCharges, ChargeModel, FFType,
+        amber::{AmberModel, NonbondedOptions},
+    };
+    let mut system = system;
+    system.apply_charges(ChargeModel::Espaloma)?;
+    let model = AmberModel::gaff(
+        &system,
+        FFType::Gaff2,
+        NonbondedOptions {
+            cutoff: 0.12,
+            switch_distance: 0.10,
+        },
+    )?;
+    let gpu = ctx.prepare(&model, &movable)?;
+    let initial = model.evaluate_movable(&x, &movable)?;
+    let reports = gpu.minimize(
+        &mut [x],
+        MinimizeOptions {
+            max_steps: 0,
+            ..Default::default()
+        },
+    )?;
+    assert!((reports[0].final_energy - initial.energy.total()).abs() < 0.05);
+    Ok(())
+}

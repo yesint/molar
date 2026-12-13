@@ -230,7 +230,11 @@ impl Minimizer for Worker<'_> {
             }
             .into());
         }
-        let stretches = self.model.bonds.iter().map(|&(ids, k, _)| (ids, k));
+        let stretches = self
+            .model
+            .bonds
+            .iter()
+            .flat_map(|&(ids, k, _)| ids.map(|i| (i, k / 3.)));
         self.buffers.run(
             x,
             mask,

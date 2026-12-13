@@ -3,10 +3,7 @@
 // The formulas follow the CPU reference in energy.rs and nonbonded.rs.
 // See Cornell et al., JACS 117 (1995), eq. 1, and assets/amber/NONBONDED.md
 // for the switched LJ and shifted-force Coulomb expressions.
-fn evaluate(i: u32, pos: vec3f) -> vec4f {
-    xyz[i] = pos;
-    workgroupBarrier();
-    if i >= opt.n { return vec4f(0.0); }
+fn bonded(i: u32) -> vec4f {
     let atom = atoms[i];
     var g = vec3f(0.0);
     var e = 0.0;
@@ -62,37 +59,37 @@ fn evaluate(i: u32, pos: vec3f) -> vec4f {
         }
     }
 
+    return vec4f(g,e);
+}
+
+fn pair_value(delta: vec3f, pair: vec4f) -> vec4f {
+    let invalid = vec4f(0.0,0.0,0.0,1e35);
     let rc = opt.cutoff;
     let inv_rc = 1.0/rc;
-    for (var j = 0u; j < opt.n; j++) {
-        let pair = pairs[j*opt.n+i];
-        let delta = pos-xyz[j];
-        let r2 = dot(delta,delta);
-        let ordinary = pair.w > 0.0;
-        if pair.w == 0.0 || (ordinary && r2 >= rc*rc) { continue; }
-        if r2 < 1e-24 { return invalid; }
-        let inv = inverseSqrt(r2);
-        let r = r2*inv;
-        let q = pair.x*inv;
-        let q2 = q*q;
-        let q6 = q2*q2*q2;
-        let lj = pair.y*q6*(q6-2.0);
-        let ljf = 12.0*pair.y*q6*(q6-1.0)*inv;
-        var sw = 1.0;
-        var ds = 0.0;
-        var coul = pair.z*inv;
-        var cf = coul*inv;
-        if ordinary {
-            let width = rc-opt.switch_at;
-            let x = clamp((r-opt.switch_at)/width,0.0,1.0);
-            sw = 1.0 + x*x*x*(-10.0+x*(15.0-6.0*x));
-            ds = -30.0*x*x*(1.0-x)*(1.0-x)/width;
-            coul += pair.z*((r-rc)*inv_rc-1.0)*inv_rc;
-            cf -= pair.z*inv_rc*inv_rc;
-        }
-        e += 0.5*(sw*lj+coul);
-        g -= delta*((sw*ljf-ds*lj+cf)*inv);
+    let r2 = dot(delta,delta);
+    let ordinary = pair.w > 0.0;
+    if pair.w == 0.0 || (ordinary && r2 >= rc*rc) { return vec4f(0.0); }
+    if r2 < 1e-24 { return invalid; }
+    let inv = inverseSqrt(r2);
+    let r = r2*inv;
+    let q = pair.x*inv;
+    let q2 = q*q;
+    let q6 = q2*q2*q2;
+    let lj = pair.y*q6*(q6-2.0);
+    let ljf = 12.0*pair.y*q6*(q6-1.0)*inv;
+    var sw = 1.0;
+    var ds = 0.0;
+    var coul = pair.z*inv;
+    var cf = coul*inv;
+    if ordinary {
+        let width = rc-opt.switch_at;
+        let x = clamp((r-opt.switch_at)/width,0.0,1.0);
+        sw = 1.0 + x*x*x*(-10.0+x*(15.0-6.0*x));
+        ds = -30.0*x*x*(1.0-x)*(1.0-x)/width;
+        coul += pair.z*((r-rc)*inv_rc-1.0)*inv_rc;
+        cf -= pair.z*inv_rc*inv_rc;
     }
-    if !valid(e) || !valid(dot(g,g)) { return invalid; }
-    return vec4f(select(vec3f(0.0),g,atom.movable!=0u),e);
+    let e = 0.5*(sw*lj+coul);
+    let g = -delta*((sw*ljf-ds*lj+cf)*inv);
+    return vec4f(g,e);
 }

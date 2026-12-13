@@ -176,7 +176,7 @@ impl AmberMinimizer<'_> {
             .bonded()
             .bonds()
             .iter()
-            .map(|b| (b.atoms, 2. * b.parameter.k));
+            .flat_map(|b| b.atoms.map(|i| (i, 2. * b.parameter.k / 3.)));
         let mut report = self.buffers.run(
             positions,
             movable,
@@ -216,12 +216,20 @@ pub(crate) fn project_gradient(
 }
 
 impl MinimizeBuffers {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) fn final_gradient(&self) -> impl Iterator<Item = (usize, V)> + '_ {
+        self.active
+            .iter()
+            .copied()
+            .zip(self.gradient.iter().copied())
+    }
+
     pub(crate) fn run(
         &mut self,
         positions: &mut [V],
         movable: &[bool],
         options: MinimizeOptions,
-        stretches: impl Iterator<Item = ([usize; 2], f64)>,
+        contributions: impl Iterator<Item = (usize, f64)>,
         mut score: impl FnMut(&[V], &[usize], &mut [V]) -> Result<AmberEnergy, EvaluationError>,
         mut accepted_step: impl FnMut(usize, &[V], AmberEnergy),
     ) -> Result<MinimizeResult, MinimizeError> {
@@ -260,12 +268,8 @@ impl MinimizeBuffers {
         // Normalize by the mean stiffness, leaving an unbonded system at unit scale.
         stiffness.clear();
         stiffness.resize(positions.len(), 0.);
-        for (atoms, k) in stretches {
-            for i in atoms {
-                if movable[i] {
-                    stiffness[i] += k / 3.;
-                }
-            }
+        for (i, contribution) in contributions {
+            stiffness[i] += contribution;
         }
         let mean = active.iter().map(|&i| stiffness[i]).sum::<f64>() / active.len().max(1) as f64;
         diagonal.clear();

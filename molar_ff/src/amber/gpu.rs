@@ -4,9 +4,13 @@ use anyhow::{Context, Result, ensure};
 use pollster::block_on;
 use wgpu::{Buffer, BufferUsages as Usage, util::DeviceExt};
 
+mod large;
+
+// The fused kernel assigns one lane per atom. Larger models use multiple
+// workgroups per frame and never construct a dense pair table.
+const FUSED_LIMIT: usize = 256;
+
 /// A single topology and movable mask, shared across independent conformers.
-/// Dense pair storage is intended for small molecules (1 to 256 atoms).
-/// The CPU implementation remains available for large systems and f64 refinement.
 pub struct GpuMinimizer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -16,13 +20,14 @@ pub struct GpuMinimizer {
     atoms: Buffer,
     terms: Buffer,
     pairs: Buffer,
+    large: Option<large::Topology>,
     cutoff: f32,
     switch: f32,
 }
 
 /// Energy and forces at the last accepted iterate. Forces on fixed atoms are zero.
 /// Energies exclude interactions within the fixed group and use kJ/mol.
-/// All GPU calculations use f32. Coordinates use nm and forces use kJ/mol/nm.
+/// GPU force kernels use f32. Coordinates use nm and forces use kJ/mol/nm.
 #[derive(Debug)]
 pub struct GpuMinimizeResult {
     pub initial_energy: f64,
@@ -43,6 +48,14 @@ pub struct GpuContext {
     pipelines: std::collections::BTreeMap<(usize, bool), wgpu::ComputePipeline>,
 }
 
+enum Pairs {
+    Dense(Vec<[f32; 4]>),
+    Sparse {
+        rows: Vec<Vec<[u32; 4]>>,
+        params: Vec<[f32; 4]>,
+    },
+}
+
 impl GpuContext {
     /// Select a physical adapter. This never falls back to software rendering.
     pub fn new() -> Result<Self> {
@@ -57,7 +70,15 @@ impl GpuContext {
             "only software adapter available: {}",
             info.name
         );
-        let (device, queue) = block_on(adapter.request_device(&Default::default()))?;
+        let limits = adapter.limits();
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+                max_buffer_size: limits.max_buffer_size,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))?;
         Ok(Self {
             device,
             queue,
@@ -70,10 +91,7 @@ impl GpuContext {
     /// Returned minimizers own handles to the shared device and pipeline.
     pub fn prepare(&mut self, model: &AmberModel, movable: &[bool]) -> Result<GpuMinimizer> {
         let n = model.atom_indices().len();
-        ensure!(
-            (1..=256).contains(&n),
-            "GPU mode requires 1 to 256 atoms, got {n}"
-        );
+        ensure!(n > 0 && u32::try_from(n).is_ok(), "invalid atom count {n}");
         ensure!(movable.len() == n, "expected {n} movable flags");
         let mut lists = vec![Vec::<[u32; 8]>::new(); n];
         let mut stiffness = vec![0.0; n];
@@ -113,6 +131,47 @@ impl GpuContext {
             }
         }
         let nb = model.nonbonded();
+        let cutoff = nb.options().cutoff as f32;
+        let switch = nb.options().switch_distance as f32;
+        ensure!(
+            cutoff.is_finite() && cutoff > switch && switch > 0.0,
+            "cutoff invalid in f32"
+        );
+        if n > FUSED_LIMIT {
+            let mut rows = vec![vec![]; n];
+            for exc in nb.exceptions() {
+                let [i, j] = exc.atoms;
+                let a = &nb.atoms()[i];
+                let b = &nb.atoms()[j];
+                let p = [
+                    a.parameter.radius + b.parameter.radius,
+                    (a.parameter.epsilon * b.parameter.epsilon).sqrt() * exc.lj_scale,
+                    COULOMB_CONSTANT * a.charge * b.charge * exc.coulomb_scale,
+                ];
+                large::add_pair(&mut rows, i, j, p);
+            }
+            let params = nb
+                .atoms()
+                .iter()
+                .map(|a| {
+                    [
+                        a.parameter.radius as f32,
+                        a.parameter.epsilon.sqrt() as f32,
+                        a.charge as f32,
+                        0.0,
+                    ]
+                })
+                .collect();
+            return self.upload(
+                movable,
+                lists,
+                stiffness,
+                Pairs::Sparse { rows, params },
+                cutoff,
+                switch,
+                false,
+            );
+        }
         let mut pairs = vec![[0.0f32; 4]; n * n];
         let mut set_pair = |i: usize, j: usize, lj: f64, elec: f64, mode: f32| {
             if !movable[i] && !movable[j] {
@@ -144,13 +203,15 @@ impl GpuContext {
             let [i, j] = exc.atoms;
             set_pair(i, j, exc.lj_scale, exc.coulomb_scale, -1.0);
         }
-        let cutoff = nb.options().cutoff as f32;
-        let switch = nb.options().switch_distance as f32;
-        ensure!(
-            cutoff.is_finite() && cutoff > switch && switch > 0.0,
-            "cutoff invalid in f32"
-        );
-        self.upload(movable, lists, stiffness, pairs, cutoff, switch, false)
+        self.upload(
+            movable,
+            lists,
+            stiffness,
+            Pairs::Dense(pairs),
+            cutoff,
+            switch,
+            false,
+        )
     }
 
     pub(crate) fn prepare_mmff(
@@ -161,8 +222,8 @@ impl GpuContext {
         use crate::ForceField;
         let n = model.atom_types().len();
         ensure!(
-            (1..=256).contains(&n) && movable.len() == n,
-            "expected 1 to 256 atoms and matching mask"
+            n > 0 && u32::try_from(n).is_ok() && movable.len() == n,
+            "expected a nonempty topology and matching mask"
         );
         let mut lists = vec![Vec::<[u32; 8]>::new(); n];
         let mut stiffness = vec![0.; n];
@@ -204,6 +265,26 @@ impl GpuContext {
         for &(ids, k) in &model.oop {
             add(&ids, [k, 0., 0., 6.]);
         }
+        if n > FUSED_LIMIT {
+            let mut rows = vec![vec![]; n];
+            for &([i, j], p) in &model.pairs {
+                if movable[i] || movable[j] {
+                    large::add_pair(&mut rows, i, j, p);
+                }
+            }
+            return self.upload(
+                movable,
+                lists,
+                stiffness,
+                Pairs::Sparse {
+                    rows,
+                    params: vec![],
+                },
+                0.,
+                0.,
+                true,
+            );
+        }
         let mut pairs = vec![[0f32; 4]; n * n];
         for &([i, j], [r, e, q]) in &model.pairs {
             if movable[i] || movable[j] {
@@ -212,7 +293,7 @@ impl GpuContext {
                 pairs[j * n + i] = p;
             }
         }
-        self.upload(movable, lists, stiffness, pairs, 0., 0., true)
+        self.upload(movable, lists, stiffness, Pairs::Dense(pairs), 0., 0., true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,13 +302,18 @@ impl GpuContext {
         movable: &[bool],
         lists: Vec<Vec<[u32; 8]>>,
         stiffness: Vec<f64>,
-        pairs: Vec<[f32; 4]>,
+        pairs: Pairs,
         cutoff: f32,
         switch: f32,
         mmff: bool,
     ) -> Result<GpuMinimizer> {
         let n = movable.len();
-        let width = n.next_power_of_two().max(32);
+        // Zero is the cache key for the multi-workgroup pipeline.
+        let width = if n > FUSED_LIMIT {
+            0
+        } else {
+            n.next_power_of_two().max(32)
+        };
         let pipeline = match self.pipelines.entry((width, mmff)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -237,9 +323,15 @@ impl GpuContext {
                 } else {
                     include_str!("gpu/amber.wgsl")
                 };
-                let source = include_str!("gpu/minimize.wgsl")
+                let template = if width == 0 {
+                    include_str!("gpu/large.wgsl")
+                } else {
+                    include_str!("gpu/minimize.wgsl")
+                };
+                let source = template
                     .replace("__WIDTH__", &width.to_string())
-                    .replace("__EVALUATE__", eval);
+                    .replace("__EVALUATE__", eval)
+                    .replace("__COULOMB__", &format!("{COULOMB_CONSTANT:.12}"));
                 let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("MolAR L-BFGS"),
@@ -267,6 +359,15 @@ impl GpuContext {
                 usage: Usage::STORAGE,
             })
         };
+        let limit = device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(device.limits().max_buffer_size);
+        ensure!(
+            n as u64 * 16 <= limit
+                && lists.iter().map(|l| l.len() as u64).sum::<u64>() * 32 <= limit,
+            "atom or bonded term buffer exceeds the device limit of {limit} bytes"
+        );
         let mean =
             stiffness.iter().sum::<f64>() / movable.iter().filter(|&&m| m).count().max(1) as f64;
         let mut terms = Vec::new();
@@ -291,7 +392,14 @@ impl GpuContext {
         }
         let atoms = upload("atoms", atoms.as_flattened());
         let terms = upload("terms", terms.as_flattened());
-        let pairs = upload("pairs", bytemuck::cast_slice(&pairs));
+        let (pairs, large) = match pairs {
+            Pairs::Dense(data) => (upload("pairs", bytemuck::cast_slice(&data)), None),
+            Pairs::Sparse { rows, params } => {
+                let (data, topology) =
+                    large::Topology::new(device, rows, params, stiffness, limit)?;
+                (upload("pair rows", data.as_flattened()), Some(topology))
+            }
+        };
         Ok(GpuMinimizer {
             device: device.clone(),
             queue: self.queue.clone(),
@@ -301,6 +409,7 @@ impl GpuContext {
             atoms,
             terms,
             pairs,
+            large,
             cutoff,
             switch,
         })
@@ -350,6 +459,9 @@ impl GpuMinimizer {
         );
         if frames.is_empty() {
             return Ok(vec![]);
+        }
+        if let Some(topology) = &self.large {
+            return topology.minimize(self, frames, opt);
         }
         let limits = self.device.limits();
         ensure!(
