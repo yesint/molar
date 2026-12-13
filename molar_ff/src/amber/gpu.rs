@@ -325,6 +325,16 @@ impl GpuMinimizer {
         frames: &mut [Vec<[f64; 3]>],
         opt: MinimizeOptions,
     ) -> Result<Vec<GpuMinimizeResult>> {
+        self.minimize_frames(frames, opt)
+    }
+
+    /// The same minimization for borrowed frames, including contiguous
+    /// chunks of a caller-owned coordinate buffer.
+    pub fn minimize_frames<F: std::ops::DerefMut<Target = [[f64; 3]]>>(
+        &self,
+        frames: &mut [F],
+        opt: MinimizeOptions,
+    ) -> Result<Vec<GpuMinimizeResult>> {
         let n = self.movable.len();
         let tol = opt.force_tolerance as f32;
         let disp = opt.max_displacement as f32;
@@ -361,7 +371,7 @@ impl GpuMinimizer {
             let origin: [f64; 3] =
                 std::array::from_fn(|k| frame.iter().map(|p| p[k]).sum::<f64>() / n as f64);
             origins.push(origin);
-            for pos in frame {
+            for pos in frame.iter() {
                 let [x, y, z] = std::array::from_fn(|k| (pos[k] - origin[k]) as f32);
                 ensure!(
                     x.is_finite() && y.is_finite() && z.is_finite(),
