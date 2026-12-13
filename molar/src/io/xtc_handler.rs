@@ -98,15 +98,18 @@ impl FileFormatHandler for XtcFileHandler {
                     .map(|c| Pos::new(c[0] as Float, c[1] as Float, c[2] as Float))
                     .collect();
 
-                // Create a periodic box matrix (boxvec is [f32; 9])
-                let m = Matrix3f::from_iterator(boxvec.into_iter().map(|x| x as Float));
-                // Update frame counter
                 r.cur_fr += 1;
-                // Create and return our State
+                // The XTC writer uses an all-zero matrix for a missing box.
+                let pbox = if boxvec == [0.0; 9] {
+                    None
+                } else {
+                    let m = Matrix3f::from_iterator(boxvec.into_iter().map(|x| x as Float));
+                    Some(PeriodicBox::from_matrix(m).map_err(XtcHandlerError::Pbc)?)
+                };
                 Ok(State {
                     coords,
                     time: time as Float,
-                    pbox: Some(PeriodicBox::from_matrix(m).map_err(|e| XtcHandlerError::Pbc(e))?),
+                    pbox,
                     ..Default::default()
                 })
             }
