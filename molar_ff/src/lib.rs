@@ -1,4 +1,25 @@
-//! Force-field atom typing, partial charges, and Amber mechanics for MolAR.
+//! Molecular mechanics for GAFF, GAFF2, MMFF94 and MMFF94s.
+//!
+//! Use [`ForceFieldKind::prepare`] to obtain a [`ForceField`] with assigned
+//! atom types, charges and parameters. The same interface supports CPU and
+//! GPU minimization for every force field.
+//!
+//! ```no_run
+//! use molar::prelude::*;
+//! use molar_ff::{ForceFieldKind, MinimizeOptions};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let sys = System::from_file("ligand.sdf")?;
+//! let model = ForceFieldKind::Mmff94.prepare(&sys, 1.0)?;
+//! let mut xyz: Vec<_> = sys.state().coords.iter()
+//!     .map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect();
+//! let movable = vec![true; xyz.len()];
+//! let report = model.minimize(&mut xyz, &movable, MinimizeOptions::default())?;
+//! println!("{} kJ/mol", report.final_energy.total());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # GAFF atom typing
 //!
 //! This crate assigns GAFF and GAFF2 atom types to a molecule. Typing is
 //! exposed through the [`ApplyFF`] trait, which is blanket-implemented for every MolAR
@@ -38,6 +59,8 @@ mod prepare;
 
 pub mod charge;
 pub mod amber;
+mod mmff;
+pub use mmff::MmffError;
 
 pub use prepare::{PrepareForFF, PrepareOptions};
 
@@ -316,3 +339,9 @@ impl<T: AtomMutProvider + BondProvider> ApplyCharges for T {
         Ok(())
     }
 }
+
+mod mechanics;
+pub use mechanics::{Energy, Evaluation, ForceField, ForceFieldError, ForceFieldKind, Minimizer};
+pub use amber::{EvaluationError, MinimizeError, MinimizeOptions, MinimizeResult, StopReason};
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use amber::{GpuContext, GpuMinimizer, GpuMinimizeResult};

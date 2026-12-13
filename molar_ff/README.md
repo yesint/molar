@@ -1,8 +1,52 @@
 # molar_ff
 
-Force-field atom typing, partial charges, and bonded mechanics for [MolAR](https://github.com/yesint/molar).
+MolAR assigns atom types, partial charges and force-field parameters in Rust.
+The `ForceField` trait supports GAFF, GAFF2, MMFF94 and MMFF94s. All four
+use the same CPU and GPU minimization interfaces.
 
-Assigns [GAFF](https://ambermd.org/antechamber/gaff.html) (General Amber Force Field)
+## Prepare and minimize a molecule
+
+Supply a molecule with explicit hydrogens, bond orders and formal charges.
+Choose `ForceFieldKind::Gaff`, `Gaff2`, `Mmff94` or `Mmff94s` and set the
+relative permittivity. Preparation leaves the input system unchanged.
+
+```rust,ignore
+use molar::prelude::*;
+use molar_ff::{ForceFieldKind, MinimizeOptions};
+let sys = System::from_file("ligand.sdf")?;
+let model = ForceFieldKind::Mmff94.prepare(&sys, 1.0)?;
+let mut xyz: Vec<_> = sys.state().coords.iter()
+    .map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect();
+let movable = vec![true; xyz.len()];
+let report = model.minimize(&mut xyz, &movable, MinimizeOptions::default())?;
+println!("{} kJ/mol", report.final_energy.total());
+```
+
+The model exposes `atom_types()`, `charges()`, `equilibrium_bonds()`,
+`equilibrium_angles()`, `evaluate()` and `evaluate_movable()`. Coordinates
+use nm, angles use radians, energies use kJ/mol and forces use kJ/mol/nm.
+The mask excludes interactions involving only fixed atoms. For repeated
+minimizations, share the model across threads and retain one `model.minimizer()`
+per worker. With the `gpu` feature, retain a `GpuContext` and call
+`model.prepare_gpu(&mut context, &movable)?.minimize(&mut batch, options)?`.
+The GPU supports up to 256 atoms per molecule.
+
+GAFF and GAFF2 use Espaloma charges and the default Amber cutoff settings.
+MMFF uses its own charge model and all eligible intrafragment pairs. See
+[MMFF sources and license notices](assets/mmff/README.md). In the shared
+energy report, MMFF angles include stretch-bend and impropers contain the
+out-of-plane energy. Use `energy.van_der_waals()` for the Lennard-Jones or
+buffered 14-7 term.
+
+Relative permittivity must be finite and at least one. It divides only
+the electrostatic energy and its force contribution. The model returns
+effective charges in elementary charge units, scaled by the reciprocal
+square root of the relative permittivity. This uniform screening does
+not include a solvation free energy.
+
+## GAFF atom typing
+
+The GAFF implementation assigns [GAFF](https://ambermd.org/antechamber/gaff.html) (General Amber Force Field)
 atom types to a molecule, reproducing AmberTools `antechamber`'s `atomtype` perception.
 
 Typing is exposed through the [`ApplyFF`] trait, implemented for any MolAR object that

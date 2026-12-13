@@ -1,4 +1,4 @@
-//! Batched single-precision Amber L-BFGS on native wgpu devices.
+//! Batched single-precision L-BFGS on native wgpu devices.
 use super::{AmberModel, COULOMB_CONSTANT, MinimizeOptions, StopReason};
 use anyhow::{Context, Result, ensure};
 use pollster::block_on;
@@ -40,7 +40,7 @@ pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     name: String,
-    pipelines: std::collections::BTreeMap<usize, wgpu::ComputePipeline>,
+    pipelines: std::collections::BTreeMap<(usize, bool), wgpu::ComputePipeline>,
 }
 
 impl GpuContext {
@@ -75,40 +75,6 @@ impl GpuContext {
             "GPU mode requires 1 to 256 atoms, got {n}"
         );
         ensure!(movable.len() == n, "expected {n} movable flags");
-        let width = n.next_power_of_two().max(32);
-        let pipeline = match self.pipelines.entry(width) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let device = &self.device;
-                let source =
-                    include_str!("gpu/minimize.wgsl").replace("__WIDTH__", &width.to_string());
-                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Amber L-BFGS"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
-                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("Amber L-BFGS"),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some("minimize"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
-                if let Some(err) = block_on(validation.pop()) {
-                    anyhow::bail!("{err}");
-                }
-                entry.insert(pipeline).clone()
-            }
-        };
-        let device = &self.device;
-        let upload = |label, data: &[u32]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(data),
-                usage: Usage::STORAGE,
-            })
-        };
         let mut lists = vec![Vec::<[u32; 8]>::new(); n];
         let mut stiffness = vec![0.0; n];
         // Terms are stored per incident atom, matching the shader's Term layout.
@@ -146,30 +112,6 @@ impl GpuContext {
                 }
             }
         }
-        let mean =
-            stiffness.iter().sum::<f64>() / movable.iter().filter(|&&m| m).count().max(1) as f64;
-        let mut terms = Vec::new();
-        let mut atoms = Vec::new();
-        for (i, list) in lists.into_iter().enumerate() {
-            let begin = terms.len() as u32;
-            terms.extend(list);
-            let weight = if stiffness[i] > 0.0 {
-                (mean / stiffness[i]).clamp(0.1, 10.0)
-            } else {
-                1.0
-            };
-            atoms.push([
-                begin,
-                terms.len() as u32,
-                (weight as f32).to_bits(),
-                movable[i] as u32,
-            ]);
-        }
-        if terms.is_empty() {
-            terms.push([0; 8]);
-        }
-        let atoms = upload("atoms", atoms.as_flattened());
-        let terms = upload("terms", terms.as_flattened());
         let nb = model.nonbonded();
         let mut pairs = vec![[0.0f32; 4]; n * n];
         let mut set_pair = |i: usize, j: usize, lj: f64, elec: f64, mode: f32| {
@@ -202,13 +144,154 @@ impl GpuContext {
             let [i, j] = exc.atoms;
             set_pair(i, j, exc.lj_scale, exc.coulomb_scale, -1.0);
         }
-        let pairs = upload("pairs", bytemuck::cast_slice(&pairs));
         let cutoff = nb.options().cutoff as f32;
         let switch = nb.options().switch_distance as f32;
         ensure!(
             cutoff.is_finite() && cutoff > switch && switch > 0.0,
             "cutoff invalid in f32"
         );
+        self.upload(movable, lists, stiffness, pairs, cutoff, switch, false)
+    }
+
+    pub(crate) fn prepare_mmff(
+        &mut self,
+        model: &crate::mmff::MmffModel,
+        movable: &[bool],
+    ) -> Result<GpuMinimizer> {
+        use crate::ForceField;
+        let n = model.atom_types().len();
+        ensure!(
+            (1..=256).contains(&n) && movable.len() == n,
+            "expected 1 to 256 atoms and matching mask"
+        );
+        let mut lists = vec![Vec::<[u32; 8]>::new(); n];
+        let mut stiffness = vec![0.; n];
+        let mut add = |ids: &[usize], p: [f64; 4]| {
+            if !ids.iter().any(|&i| movable[i]) {
+                return;
+            }
+            let mut term = [0u32; 8];
+            for (dst, &id) in term.iter_mut().zip(ids) {
+                *dst = id as u32;
+            }
+            term[4..].copy_from_slice(&p.map(|v| (v as f32).to_bits()));
+            for &i in ids {
+                lists[i].push(term);
+            }
+        };
+        for &(ids, k, r) in &model.bonds {
+            add(&ids, [k, r, 0., 2.]);
+            for i in ids {
+                if movable[i] {
+                    stiffness[i] += k / 3.;
+                }
+            }
+        }
+        for a in &model.angles {
+            let [i, j, k] = a.ids;
+            add(&a.ids, [a.k, a.theta, if a.linear { 1. } else { 0. }, 3.]);
+            if !a.linear {
+                for (idx, ids) in [a.ids, [k, j, i]].into_iter().enumerate() {
+                    if a.coupling[idx] != 0. {
+                        add(&ids, [a.coupling[idx], a.lengths[idx], a.theta, 5.]);
+                    }
+                }
+            }
+        }
+        for &(ids, [a, b, c]) in &model.torsions {
+            add(&ids, [a, b, c, 4.]);
+        }
+        for &(ids, k) in &model.oop {
+            add(&ids, [k, 0., 0., 6.]);
+        }
+        let mut pairs = vec![[0f32; 4]; n * n];
+        for &([i, j], [r, e, q]) in &model.pairs {
+            if movable[i] || movable[j] {
+                let p = [r as f32, e as f32, q as f32, 1.];
+                pairs[i * n + j] = p;
+                pairs[j * n + i] = p;
+            }
+        }
+        self.upload(movable, lists, stiffness, pairs, 0., 0., true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload(
+        &mut self,
+        movable: &[bool],
+        lists: Vec<Vec<[u32; 8]>>,
+        stiffness: Vec<f64>,
+        pairs: Vec<[f32; 4]>,
+        cutoff: f32,
+        switch: f32,
+        mmff: bool,
+    ) -> Result<GpuMinimizer> {
+        let n = movable.len();
+        let width = n.next_power_of_two().max(32);
+        let pipeline = match self.pipelines.entry((width, mmff)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let device = &self.device;
+                let eval = if mmff {
+                    include_str!("../mmff/evaluate.wgsl")
+                } else {
+                    include_str!("gpu/amber.wgsl")
+                };
+                let source = include_str!("gpu/minimize.wgsl")
+                    .replace("__WIDTH__", &width.to_string())
+                    .replace("__EVALUATE__", eval);
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("MolAR L-BFGS"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("MolAR L-BFGS"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("minimize"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                if let Some(err) = block_on(validation.pop()) {
+                    anyhow::bail!("{err}");
+                }
+                entry.insert(pipeline).clone()
+            }
+        };
+        let device = &self.device;
+        let upload = |label, data: &[u32]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: Usage::STORAGE,
+            })
+        };
+        let mean =
+            stiffness.iter().sum::<f64>() / movable.iter().filter(|&&m| m).count().max(1) as f64;
+        let mut terms = Vec::new();
+        let mut atoms = Vec::new();
+        for (i, list) in lists.into_iter().enumerate() {
+            let begin = terms.len() as u32;
+            terms.extend(list);
+            let weight = if stiffness[i] > 0.0 {
+                (mean / stiffness[i]).clamp(0.1, 10.0)
+            } else {
+                1.0
+            };
+            atoms.push([
+                begin,
+                terms.len() as u32,
+                (weight as f32).to_bits(),
+                movable[i] as u32,
+            ]);
+        }
+        if terms.is_empty() {
+            terms.push([0; 8]);
+        }
+        let atoms = upload("atoms", atoms.as_flattened());
+        let terms = upload("terms", terms.as_flattened());
+        let pairs = upload("pairs", bytemuck::cast_slice(&pairs));
         Ok(GpuMinimizer {
             device: device.clone(),
             queue: self.queue.clone(),

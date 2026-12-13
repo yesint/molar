@@ -92,7 +92,7 @@ pub struct AmberMinimizer<'a> {
 }
 
 #[derive(Default)]
-struct MinimizeBuffers {
+pub(crate) struct MinimizeBuffers {
     active: Vec<usize>,
     trial: Vec<V>,
     gradient: Vec<V>,
@@ -155,23 +155,9 @@ impl AmberMinimizer<'_> {
         positions: &mut [V],
         movable: &[bool],
         options: MinimizeOptions,
-        mut accepted_step: impl FnMut(usize, &[V], AmberEnergy),
+        accepted_step: impl FnMut(usize, &[V], AmberEnergy),
     ) -> Result<MinimizeResult, MinimizeError> {
-        if !options.force_tolerance.is_finite()
-            || options.force_tolerance <= 0.0
-            || !options.max_displacement.is_finite()
-            || options.max_displacement <= 0.0
-            || options.history == 0
-            || options.history > 64
-        {
-            return Err(MinimizeError::InvalidOptions);
-        }
-        if movable.len() != positions.len() {
-            return Err(MinimizeError::MaskSize {
-                expected: positions.len(),
-                actual: movable.len(),
-            });
-        }
+        validate(positions, movable, options)?;
         if self.model.atom_indices().len() != positions.len() {
             return Err(EvaluationError::Size {
                 expected: self.model.atom_indices().len(),
@@ -179,6 +165,67 @@ impl AmberMinimizer<'_> {
             }
             .into());
         }
+        let bonded = &mut self.bonded;
+        let pairs = &mut self.pairs;
+        let scratch = &mut self.scratch;
+        bonded.reset(self.model.bonded(), movable);
+        pairs.reset(positions, movable)?;
+        scratch.forces.resize(positions.len(), [0.; 3]);
+        let stiffness = self
+            .model
+            .bonded()
+            .bonds()
+            .iter()
+            .map(|b| (b.atoms, 2. * b.parameter.k));
+        let mut report = self.buffers.run(
+            positions,
+            movable,
+            options,
+            stiffness,
+            |p, active, gradient| {
+                scratch.forces.fill([0.; 3]);
+                scratch.energy = Default::default();
+                let bonded_energy = bonded.evaluate(p, &mut scratch.forces)?;
+                pairs.evaluate(p, active, scratch)?;
+                let energy = AmberEnergy {
+                    bonded: bonded_energy,
+                    nonbonded: scratch.energy,
+                };
+                project_gradient(energy, &scratch.forces, active, gradient)
+            },
+            accepted_step,
+        )?;
+        report.neighbor_rebuilds = pairs.rebuilds;
+        Ok(report)
+    }
+}
+
+pub(crate) fn project_gradient(
+    energy: AmberEnergy,
+    forces: &[V],
+    active: &[usize],
+    gradient: &mut [V],
+) -> Result<AmberEnergy, EvaluationError> {
+    if !energy.total().is_finite() || forces.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(EvaluationError::Overflow);
+    }
+    for (out, &i) in gradient.iter_mut().zip(active.iter()) {
+        *out = forces[i].map(|f| -f);
+    }
+    Ok(energy)
+}
+
+impl MinimizeBuffers {
+    pub(crate) fn run(
+        &mut self,
+        positions: &mut [V],
+        movable: &[bool],
+        options: MinimizeOptions,
+        stretches: impl Iterator<Item = ([usize; 2], f64)>,
+        mut score: impl FnMut(&[V], &[usize], &mut [V]) -> Result<AmberEnergy, EvaluationError>,
+        mut accepted_step: impl FnMut(usize, &[V], AmberEnergy),
+    ) -> Result<MinimizeResult, MinimizeError> {
+        validate(positions, movable, options)?;
         let MinimizeBuffers {
             active,
             trial,
@@ -192,7 +239,7 @@ impl AmberMinimizer<'_> {
             alphas,
             history,
             spare,
-        } = &mut self.buffers;
+        } = self;
         active.clear();
         active.extend((0..positions.len()).filter(|&i| movable[i]));
         trial.clear();
@@ -202,32 +249,10 @@ impl AmberMinimizer<'_> {
         }
         alphas.resize(options.history, 0.);
         spare.extend(history.drain(..));
-        let bonded = &mut self.bonded;
-        let pairs = &mut self.pairs;
-        let scratch = &mut self.scratch;
-        bonded.reset(self.model.bonded(), movable);
-        pairs.reset(positions, movable)?;
-        scratch.forces.resize(positions.len(), [0.; 3]);
         let mut evaluations = 0;
         let mut evaluate = |p: &[V], gradient: &mut [V]| -> Result<AmberEnergy, EvaluationError> {
             evaluations += 1;
-            scratch.forces.fill([0.; 3]);
-            scratch.energy = Default::default();
-            let bonded_energy = bonded.evaluate(p, &mut scratch.forces)?;
-            pairs.evaluate(p, active, scratch)?;
-            let energy = AmberEnergy {
-                bonded: bonded_energy,
-                nonbonded: scratch.energy,
-            };
-            if !energy.total().is_finite()
-                || scratch.forces.iter().flatten().any(|v| !v.is_finite())
-            {
-                return Err(EvaluationError::Overflow);
-            }
-            for (out, &i) in gradient.iter_mut().zip(active.iter()) {
-                *out = scratch.forces[i].map(|f| -f);
-            }
-            Ok(energy)
+            score(p, active, gradient)
         };
         let initial_energy = evaluate(positions, g)?;
         let mut energy = initial_energy;
@@ -235,10 +260,10 @@ impl AmberMinimizer<'_> {
         // Normalize by the mean stiffness, leaving an unbonded system at unit scale.
         stiffness.clear();
         stiffness.resize(positions.len(), 0.);
-        for bond in self.model.bonded().bonds() {
-            for i in bond.atoms {
+        for (atoms, k) in stretches {
+            for i in atoms {
                 if movable[i] {
-                    stiffness[i] += 2. * bond.parameter.k / 3.;
+                    stiffness[i] += k / 3.;
                 }
             }
         }
@@ -395,10 +420,33 @@ impl AmberMinimizer<'_> {
             initial_energy,
             final_energy: energy,
             evaluations,
-            neighbor_rebuilds: pairs.rebuilds,
+            neighbor_rebuilds: 0,
             skipped_updates,
             max_force: max_norm(g),
             reason,
         })
     }
+}
+
+fn validate(
+    positions: &[V],
+    movable: &[bool],
+    options: MinimizeOptions,
+) -> Result<(), MinimizeError> {
+    if !options.force_tolerance.is_finite()
+        || options.force_tolerance <= 0.0
+        || !options.max_displacement.is_finite()
+        || options.max_displacement <= 0.0
+        || options.history == 0
+        || options.history > 64
+    {
+        return Err(MinimizeError::InvalidOptions);
+    }
+    if movable.len() != positions.len() {
+        return Err(MinimizeError::MaskSize {
+            expected: positions.len(),
+            actual: movable.len(),
+        });
+    }
+    Ok(())
 }

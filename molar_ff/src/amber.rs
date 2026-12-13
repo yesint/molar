@@ -43,7 +43,7 @@
 
 mod energy;
 mod full;
-mod minimize;
+pub(crate) mod minimize;
 mod model;
 mod nonbonded;
 mod parameters;

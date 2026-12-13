@@ -9,21 +9,8 @@ pub enum AmberError {
     #[error(transparent)]
     Nonbonded(#[from] NonbondedError),
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AmberEnergy {
-    pub bonded: BondedEnergy,
-    pub nonbonded: NonbondedEnergy,
-}
-impl AmberEnergy {
-    pub fn total(self) -> f64 {
-        self.bonded.total() + self.nonbonded.total()
-    }
-}
-#[derive(Clone, Debug)]
-pub struct AmberEvaluation {
-    pub energy: AmberEnergy,
-    pub forces: Vec<[f64; 3]>,
-}
+// Keep the names from the original Amber API available.
+pub use crate::mechanics::{Energy as AmberEnergy, Evaluation as AmberEvaluation};
 
 /// Bonded GAFF/GAFF2 plus cutoff LJ/Coulomb. Partial charges are read from the
 /// source; callers choose the charge model (e.g. `ApplyCharges::apply_charges`).
