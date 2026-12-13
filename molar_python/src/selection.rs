@@ -29,7 +29,7 @@ use crate::{ParticleIterator, ParticlePy};
 ///    com = sel.com()
 ///    rg = sel.gyration()
 
-#[pyclass(name = "Sel", frozen)]
+#[pyclass(name = "Sel", frozen, from_py_object)]
 pub struct SelPy {
     top: UnsafeCell<Py<TopologyPy>>,
     st: UnsafeCell<Py<StatePy>>,

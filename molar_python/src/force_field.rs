@@ -6,7 +6,7 @@ use pyo3::{create_exception, exceptions::PyValueError, prelude::*, types::PyDict
 
 /// Force-field atom typing choice. Use ``FFType.Gaff`` or ``FFType.Gaff2``.
 /// Existing string names ``"gaff"`` and ``"gaff2"`` also remain supported.
-#[pyclass(name = "FFType", eq, eq_int)]
+#[pyclass(name = "FFType", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FFTypePy {
     /// General Amber Force Field.
@@ -25,7 +25,7 @@ impl From<FFTypePy> for molar_ff::FFType {
 }
 
 /// Partial-charge model. Use ``ChargeModel.Espaloma`` or ``"espaloma"``.
-#[pyclass(name = "ChargeModel", eq, eq_int)]
+#[pyclass(name = "ChargeModel", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ChargeModelPy {
     /// Espaloma-charge; preserves the total formal charge of atoms in scope.
@@ -73,7 +73,7 @@ impl ChargeArg {
 }
 
 /// Treatment of known input bond orders during preparation.
-#[pyclass(name = "InputOrders", eq, eq_int)]
+#[pyclass(name = "InputOrders", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputOrdersPy {
     /// Keep concrete input orders; solve unspecified bonds. Kekulize aromatic bonds.
@@ -92,7 +92,7 @@ impl From<InputOrdersPy> for InputOrders {
 }
 
 /// Hydrogen treatment during bond-order perception.
-#[pyclass(name = "HydrogenPolicy", eq, eq_int)]
+#[pyclass(name = "HydrogenPolicy", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HydrogenPolicyPy {
     /// Require every hydrogen to be an explicit atom.
@@ -112,7 +112,7 @@ impl From<HydrogenPolicyPy> for HydrogenPolicy {
 
 /// Distance-based connectivity settings. Distances use nm.
 /// Nested option objects are shared Python references; property edits take effect.
-#[pyclass(name = "ConnectivityOptions", get_all, set_all)]
+#[pyclass(name = "ConnectivityOptions", get_all, set_all, from_py_object)]
 #[derive(Clone)]
 pub struct ConnectivityOptionsPy {
     /// Added to the covalent-radius sum, in nm; finite and nonnegative.
@@ -157,7 +157,7 @@ impl ConnectivityOptionsPy {
 }
 
 /// Work limits for each bonded fragment during bond-order search.
-#[pyclass(name = "SearchLimits", get_all, set_all)]
+#[pyclass(name = "SearchLimits", get_all, set_all, from_py_object)]
 #[derive(Clone)]
 pub struct SearchLimitsPy {
     /// Maximum visited search nodes per fragment. Default: 5,000,000.
@@ -240,7 +240,7 @@ impl BondOrderOptionsPy {
 }
 
 /// Options for explicit hydrogen addition during preparation.
-#[pyclass(name = "HydrogenOptions", get_all, set_all)]
+#[pyclass(name = "HydrogenOptions", get_all, set_all, from_py_object)]
 #[derive(Clone)]
 pub struct HydrogenOptionsPy {
     /// Give new hydrogens zero velocities and forces if dynamics are present.
