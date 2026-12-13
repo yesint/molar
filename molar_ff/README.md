@@ -169,3 +169,69 @@ prepare sketch coordinates before minimizing.
 
 See [nonbonded methods and references](assets/amber/NONBONDED.md) for the equations,
 literature, and independent OpenMM validation procedure.
+
+## GPU minimization of conformer batches
+
+Enable the optional `gpu` feature on a native build. `GpuContext` selects a physical
+wgpu adapter and caches one compute pipeline per workgroup size. Use the same
+context to prepare several molecules. Each prepared `GpuMinimizer` holds a copy
+of one topology and one movable mask. All frames in a call must have the same
+atom order, explicit hydrogens, charge parameters and mask.
+
+```rust,ignore
+use molar_ff::amber::{GpuContext, MinimizeOptions, StopReason};
+
+// model is an AmberModel. frames is a Vec<Vec<[f64; 3]>> in nm.
+let mut context = GpuContext::new()?;
+let movable = vec![true; model.atom_indices().len()];
+let gpu = context.prepare(&model, &movable)?;
+let options = MinimizeOptions { max_steps: 200, ..Default::default() };
+let reports = gpu.minimize(&mut frames, options)?;
+for report in &reports {
+    if report.reason != StopReason::Converged {
+        eprintln!("{:?}, maximum force {}", report.reason, report.max_force);
+    }
+}
+```
+
+The implementation assigns one workgroup to each conformer and supports
+1–256 atoms per molecule. It precomputes a dense pair table, including exclusions
+and the scaled 1–4 terms. Each workgroup evaluates the bonded and nonbonded
+terms, maintains independent L-BFGS history and selects its own line-search
+steps. A call transfers coordinates to the GPU once and returns the final
+coordinates, energies, movable-atom forces and stopping information together.
+Set `max_steps` to zero for single-point evaluation. Fixed coordinates remain
+unchanged and fixed atoms have zero reported force. Interactions entirely
+within the fixed group contribute no energy. If any initial frame is invalid,
+the call returns an error and leaves all input frames unchanged.
+
+The host subtracts each frame's centroid in double precision before converting
+coordinates to single precision. The GPU uses single precision throughout. The
+CPU and GPU optimizations can reach different local minima from the same
+starting coordinates. Check final forces and stopping reasons. A frame that
+meets the tolerance in single precision can slightly exceed it when evaluated
+in double precision. For a strict force limit, check the returned coordinates
+with `AmberModel::evaluate_movable` and refine any frames above the limit.
+Use the CPU path for double precision, larger systems, or systems without a
+supported GPU.
+The GPU API returns errors when the adapter or requested batch size is
+unsupported. Reduce the number of frames per call if the history buffer exceeds
+the device limit.
+
+Run the hardware test and a benchmark from the MolAR workspace with these commands.
+
+```bash
+cargo test --release -p molar_ff --features gpu --test amber_gpu -- --ignored --nocapture
+RAYON_NUM_THREADS=8 cargo run --release -p molar_ff --features gpu --example amber_gpu -- \
+    molar_ff/tests/data/gaff_ref/sdf/Ibuprofen.sdf 100 1000 5
+```
+
+The example accepts an SDF, frame count, step limit, odd number of timing
+repetitions and an optional binary coordinate file. Each frame in that file
+contains one little-endian f64 XYZ triple in nm for each SDF atom, without a
+header. The example uses small deterministic distortions of the SDF if the
+file is omitted. Set `AMBER_GPU_DETAILS=1` for per-frame endpoint energies
+and a CPU control that rounds the centered input to single precision.
+The example reports setup separately. Its GPU timings include host transfers,
+synchronization and readback. A separate CPU evaluation checks each returned
+geometry outside the timed interval.

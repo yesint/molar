@@ -62,3 +62,8 @@ pub use nonbonded::{
     COULOMB_CONSTANT, NonbondedAtom, NonbondedEnergy, NonbondedError, NonbondedEvaluation,
     NonbondedException, NonbondedModel, NonbondedOptions,
 };
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod gpu;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use gpu::{GpuContext, GpuMinimizeResult, GpuMinimizer};
