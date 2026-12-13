@@ -1128,6 +1128,46 @@ mod tests {
     }
 
     #[test]
+    fn xtc_roundtrip_preserves_optional_box_per_frame() -> Result<()> {
+        let path = concat!(env!("OUT_DIR"), "/optional_box.xtc");
+        let mut frame = State {
+            coords: vec![Pos::new(0.25, -0.5, 1.0)],
+            time: 1.5,
+            ..Default::default()
+        };
+        let mut writer = FileHandler::create(path)?;
+        writer.write_state(&frame)?;
+        let matrix = Matrix3f::identity() * 2.0;
+        frame.pbox = Some(PeriodicBox::from_matrix(matrix)?);
+        writer.write_state(&frame)?;
+        drop(writer);
+
+        let mut reader = FileHandler::open(path)?;
+        let first = reader.read_state()?;
+        assert!(first.pbox.is_none());
+        assert_eq!(first.coords, frame.coords);
+        assert_eq!(first.time, frame.time);
+        assert_eq!(reader.read_state()?.pbox.unwrap().get_matrix(), matrix);
+        Ok(())
+    }
+
+    #[test]
+    fn xtc_rejects_partially_zero_box() -> Result<()> {
+        let mut bytes = Vec::new();
+        molly::XTCWriter::new(&mut bytes).write_frame(&molly::Frame {
+            boxvec: [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            positions: vec![0.0; 3],
+            ..Default::default()
+        })?;
+        let mut reader = FileHandler::from_reader("xtc", std::io::Cursor::new(bytes))?;
+        assert!(matches!(
+            reader.read_state().unwrap_err().kind(),
+            FileFormatError::Xtc(XtcHandlerError::Pbc(PeriodicBoxError::ZeroLengthVector))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn test_seek_frame() -> Result<()> {
         let mut r = FileHandler::open("tests/protein.xtc")?;
         r.seek_frame(2)?;
